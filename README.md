@@ -15,7 +15,7 @@ AgentShield adds a decision point between an agent runtime and external tools:
 4. Return `allow`, `deny`, or `escalate`.
 5. Store a chained audit record without raw user IDs or raw resource names.
 
-The result is a portfolio-scale security engineering project that combines backend systems, ML risk scoring, policy enforcement, audit integrity, and a minimal operator dashboard.
+The result is a project that combines backend systems, ML risk scoring, policy enforcement, audit integrity, and a minimal operator dashboard.
 
 ## Threat Model
 
