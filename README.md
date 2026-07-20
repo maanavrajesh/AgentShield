@@ -1,7 +1,7 @@
 # AgentShield
 
 
-AgentShield is a runtime security gateway that scores autonomous-agent tool calls, enforces deterministic policy, and writes privacy-preserving, tamper-evident audit logs before high-impact actions execute.
+AgentShield is a runtime security gateway for autonomous AI agents that evaluates tool-use requests, enforces deterministic access policies, and records privacy-preserving, tamper-evident audit logs before sensitive or high-impact actions are executed.
 
 ## Why This Matters
 
@@ -69,7 +69,7 @@ The ML workflow turns structured agent-action records into a high-risk classifie
 3. `agentshield_ml.train` trains candidate classifiers, selects the best model, exports artifacts, and writes metrics.
 4. The FastAPI ML service loads the exported model and preprocessing pipeline for online scoring.
 
-Measured dataset/model values from `docs/resume_metrics.md`:
+Measured dataset/model values:
 
 - Dataset rows: 2,200.
 - Feature count: 69.
