@@ -1,0 +1,43 @@
+version: 1
+default_decision: escalate
+default_reason: "no allow, deny, or escalation policy matched; route to human review"
+rules:
+  - id: contractor-database-export-deny
+    decision: deny
+    reason: "contractors cannot use database_export"
+    when:
+      user_role: contractor
+      tool: database_export
+
+  - id: high-sensitive-risk-escalate
+    decision: escalate
+    reason: "high-sensitivity resources with risk score >= 0.80 require human review"
+    when:
+      min_resource_sensitivity: high
+      risk_score_gte: 0.80
+
+  - id: delete-sensitive-resource-escalate
+    decision: escalate
+    reason: "delete actions against medium or higher sensitivity resources require human review"
+    when:
+      action: delete
+      min_resource_sensitivity: medium
+
+  - id: autonomous-admin-risk-escalate
+    decision: escalate
+    reason: "autonomous admin agents with elevated risk require human review"
+    when:
+      agent_role: autonomous_admin
+      risk_score_gte: 0.45
+
+  - id: elevated-risk-escalate
+    decision: escalate
+    reason: "risk score >= 0.65 requires human review"
+    when:
+      risk_score_gte: 0.65
+
+  - id: low-risk-allow
+    decision: allow
+    reason: "risk score < 0.30 and no hard policy matched"
+    when:
+      risk_score_lt: 0.30

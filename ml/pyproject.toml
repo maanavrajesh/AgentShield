@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=70", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agentshield-ml"
+version = "0.1.0"
+description = "Risk modeling utilities for AgentShield action scoring."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "fastapi>=0.115",
+  "joblib>=1.4",
+  "pandas>=2.2",
+  "pyarrow>=15.0",
+  "pydantic>=2.7",
+  "scikit-learn>=1.4",
+  "uvicorn>=0.30"
+]
+
+[project.optional-dependencies]
+dev = [
+  "httpx>=0.27",
+  "pytest>=8.0"
+]
+xgboost = [
+  "xgboost>=2.0"
+]
+
+[project.scripts]
+agentshield-train = "agentshield_ml.train:main"
+agentshield-export-model = "agentshield_ml.export_model:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-p no:cacheprovider"
+testpaths = ["tests"]
+pythonpath = ["src"]
