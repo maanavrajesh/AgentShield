@@ -10,11 +10,13 @@ import (
 	"strings"
 	"time"
 
-	"github.com/agent-shield/agent-shield/gateway/internal/types"
+	"github.com/maanavrajesh/AgentShield/gateway/internal/types"
 )
 
 type Client interface {
 	Score(ctx context.Context, action types.AgentAction) (types.ModelScore, error)
+	// Health reports whether the scoring service is reachable and ready.
+	Health(ctx context.Context) error
 }
 
 type HTTPClient struct {
@@ -65,13 +67,46 @@ func (c *HTTPClient) Score(ctx context.Context, action types.AgentAction) (types
 	if score.RiskScore < 0 || score.RiskScore > 1 {
 		return types.ModelScore{}, fmt.Errorf("model service returned invalid risk_score %.4f", score.RiskScore)
 	}
+	if score.OOVRatio < 0 || score.OOVRatio > 1 {
+		return types.ModelScore{}, fmt.Errorf("model service returned invalid oov_ratio %.4f", score.OOVRatio)
+	}
 	return score, nil
 }
 
+// Health probes GET {base}/health on the scoring service.
+func (c *HTTPClient) Health(ctx context.Context) error {
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/health", nil)
+	if err != nil {
+		return fmt.Errorf("build model health request: %w", err)
+	}
+
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		return fmt.Errorf("call model service health: %w", err)
+	}
+	defer response.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, 1<<16))
+
+	if response.StatusCode < 200 || response.StatusCode >= 300 {
+		return fmt.Errorf("model service health returned %d", response.StatusCode)
+	}
+	return nil
+}
+
+// StaticClient is the deterministic scorer used by tests and offline demos.
 type StaticClient struct {
-	ScoreValue float64
-	Label      string
-	Reasons    []string
+	ScoreValue          float64
+	Label               string
+	Reasons             []string
+	OOVRatio            float64
+	OutOfVocabulary     []string
+	ModelVersion        string
+	ModelArtifactSHA256 string
+	AttributionMethod   string
+	// Err, when set, makes Score fail so fail-closed behaviour can be tested.
+	Err error
+	// HealthErr, when set, makes Health fail.
+	HealthErr error
 }
 
 func NewStaticClient(score float64, label string, reasons ...string) *StaticClient {
@@ -79,14 +114,26 @@ func NewStaticClient(score float64, label string, reasons ...string) *StaticClie
 }
 
 func (c *StaticClient) Score(_ context.Context, _ types.AgentAction) (types.ModelScore, error) {
+	if c.Err != nil {
+		return types.ModelScore{}, c.Err
+	}
 	label := c.Label
 	if label == "" {
 		label = "safe"
 	}
 	return types.ModelScore{
-		RiskScore:      c.ScoreValue,
-		PredictedLabel: label,
-		ModelName:      "static-test-model",
-		Reasons:        append([]string{}, c.Reasons...),
+		RiskScore:               c.ScoreValue,
+		PredictedLabel:          label,
+		ModelName:               "static-test-model",
+		ModelVersion:            c.ModelVersion,
+		ModelArtifactSHA256:     c.ModelArtifactSHA256,
+		OOVRatio:                c.OOVRatio,
+		OutOfVocabularyFeatures: append([]string{}, c.OutOfVocabulary...),
+		AttributionMethod:       c.AttributionMethod,
+		Reasons:                 append([]string{}, c.Reasons...),
 	}, nil
+}
+
+func (c *StaticClient) Health(_ context.Context) error {
+	return c.HealthErr
 }

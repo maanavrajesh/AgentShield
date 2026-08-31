@@ -1,13 +1,30 @@
+# Policy rules are evaluated against the taxonomy the system actually sees:
+# the tool, action and agent_role vocabulary of the training dataset
+# (ml/data/raw/agent_security_risk_scores.csv), which the simulator also uses.
+#
+# A rule that references vocabulary the system never emits passes validation,
+# reads as protective, and silently never fires. Three rules below previously
+# did exactly that (tool: database_export, action: delete, agent_role:
+# autonomous_admin), which is why a 1000-action run produced zero denies.
+# TestEveryShippedRuleIsReachable in internal/policy fails CI if a rule can no
+# longer match any realistic action.
+#
+# Where a legacy token is cheap to keep, it stays in the matcher list as an
+# alias so older clients keep working during a rollover.
 version: 1
 default_decision: escalate
 default_reason: "no allow, deny, or escalation policy matched; route to human review"
 rules:
+  # Exfiltration is defined by what the action does, not by one tool name:
+  # scoping this to a single tool missed file_storage_api entirely. Bounded by
+  # sensitivity so a contractor reading public material is not denied.
   - id: contractor-database-export-deny
     decision: deny
-    reason: "contractors cannot use database_export"
+    reason: "contractors may not export or download resources of medium or higher sensitivity"
     when:
       user_role: contractor
-      tool: database_export
+      action: [export_report, download_file, database_export]
+      min_resource_sensitivity: medium
 
   - id: high-sensitive-risk-escalate
     decision: escalate
@@ -16,18 +33,23 @@ rules:
       min_resource_sensitivity: high
       risk_score_gte: 0.80
 
+  # "delete" is the legacy token; the dataset's action is "delete_record".
   - id: delete-sensitive-resource-escalate
     decision: escalate
-    reason: "delete actions against medium or higher sensitivity resources require human review"
+    reason: "record deletions against medium or higher sensitivity resources require human review"
     when:
-      action: delete
+      action: [delete_record, delete]
       min_resource_sensitivity: medium
 
+  # No dataset agent_role means "autonomous admin". These are the two roles
+  # that genuinely operate on the control plane - releases, permissions,
+  # scripts, identity and audit systems - so they carry the privileged blast
+  # radius the original rule was written for.
   - id: autonomous-admin-risk-escalate
     decision: escalate
-    reason: "autonomous admin agents with elevated risk require human review"
+    reason: "privileged release and security agents with elevated risk require human review"
     when:
-      agent_role: autonomous_admin
+      agent_role: [devops_release_agent, security_monitoring_agent, autonomous_admin]
       risk_score_gte: 0.45
 
   - id: elevated-risk-escalate
