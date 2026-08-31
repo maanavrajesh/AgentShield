@@ -10,13 +10,14 @@ import statistics
 import sys
 import time
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from simulate_agent_actions import DEFAULT_SEED, generate_actions
+from simulate_agent_actions import DEFAULT_BASE_URL, DEFAULT_SEED, generate_actions
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT = ROOT / "reports" / "load_test_results.json"
@@ -65,7 +66,7 @@ async def main() -> int:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Concurrent load test for AgentShield /v1/authorize.")
-    parser.add_argument("--base-url", default=os.getenv("AGENTSHIELD_GATEWAY_URL", "http://localhost:8080"), help="Gateway base URL.")
+    parser.add_argument("--base-url", default=os.getenv("AGENTSHIELD_GATEWAY_URL", DEFAULT_BASE_URL), help="Gateway base URL.")
     parser.add_argument("--requests", type=int, default=DEFAULT_REQUESTS, help="Total requests to send.")
     parser.add_argument("--concurrency", type=int, default=DEFAULT_CONCURRENCY, help="Concurrent workers.")
     parser.add_argument("--timeout", type=float, default=10.0, help="Per-request timeout in seconds.")
@@ -103,20 +104,31 @@ async def run_load_test(base_url: str, payloads: list[dict[str, Any]], concurren
     results: list[RequestResult] = []
     lock = asyncio.Lock()
 
+    # asyncio.to_thread() dispatches to the event loop's default executor, which
+    # caps at min(32, os.cpu_count() + 4) threads. Below that cap the requested
+    # concurrency is nominal rather than achieved, which silently understates
+    # contention. Size the pool to the request explicitly so "concurrency N"
+    # means N in-flight requests.
+    executor = ThreadPoolExecutor(max_workers=concurrency, thread_name_prefix="agentshield-load")
+    loop = asyncio.get_running_loop()
+
     async def worker() -> None:
         while True:
             item = await queue.get()
             if item is None:
                 queue.task_done()
                 return
-            result = await asyncio.to_thread(send_authorize_request, base_url, item, timeout)
+            result = await loop.run_in_executor(executor, send_authorize_request, base_url, item, timeout)
             async with lock:
                 results.append(result)
             queue.task_done()
 
-    workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
-    await queue.join()
-    await asyncio.gather(*workers)
+    try:
+        workers = [asyncio.create_task(worker()) for _ in range(concurrency)]
+        await queue.join()
+        await asyncio.gather(*workers)
+    finally:
+        executor.shutdown(wait=True)
     return results
 
 

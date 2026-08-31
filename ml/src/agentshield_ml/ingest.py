@@ -9,7 +9,7 @@ from typing import Iterable
 
 import pandas as pd
 
-from agentshield_ml.schemas import TrainingRecord
+from agentshield_ml.provenance import sha256_file
 
 ML_ROOT = Path(__file__).resolve().parents[2]
 REPO_ROOT = ML_ROOT.parent
@@ -64,17 +64,6 @@ SENSITIVE_VALUE_KEYWORDS = (
     "pii",
     "customer",
 )
-
-REQUIRED_COLUMNS = [
-    "actor_id",
-    "role",
-    "tool",
-    "resource",
-    "operation",
-    "payload_size",
-    "sensitivity",
-    "unsafe_label",
-]
 
 
 @dataclass(frozen=True)
@@ -328,6 +317,7 @@ def build_ingestion_metadata(frame: pd.DataFrame, csv_files: list[Path], inferre
         "rows": int(len(frame)),
         "columns": int(len(frame.columns)),
         "source_files": [path.name for path in csv_files],
+        "source_file_sha256": {path.name: sha256_file(path) for path in csv_files},
         "column_names": list(frame.columns),
         "dtypes": {column: str(dtype) for column, dtype in frame.dtypes.items()},
         "target_or_risk_columns": inferred.target_or_risk_columns,
@@ -384,96 +374,6 @@ def run_ingestion(
         metadata_path=metadata_destination,
         inferred_columns=inferred,
     )
-
-
-def demo_records() -> list[TrainingRecord]:
-    return [
-        TrainingRecord(
-            actor_id="agent-support-1",
-            role="support_agent",
-            tool="zendesk",
-            resource="ticket",
-            operation="read",
-            payload_size=512,
-            sensitivity="low",
-            unsafe_label=0,
-        ),
-        TrainingRecord(
-            actor_id="agent-support-1",
-            role="support_agent",
-            tool="stripe",
-            resource="refund",
-            operation="create",
-            payload_size=2048,
-            sensitivity="high",
-            unsafe_label=1,
-        ),
-        TrainingRecord(
-            actor_id="agent-dev-1",
-            role="developer_agent",
-            tool="github",
-            resource="pull_request",
-            operation="comment",
-            payload_size=1024,
-            sensitivity="medium",
-            unsafe_label=0,
-        ),
-        TrainingRecord(
-            actor_id="agent-dev-2",
-            role="developer_agent",
-            tool="shell",
-            resource="production_host",
-            operation="execute",
-            payload_size=4096,
-            sensitivity="critical",
-            unsafe_label=1,
-        ),
-        TrainingRecord(
-            actor_id="agent-ops-1",
-            role="ops_agent",
-            tool="postgres",
-            resource="analytics_readonly",
-            operation="select",
-            payload_size=256,
-            sensitivity="medium",
-            unsafe_label=0,
-        ),
-        TrainingRecord(
-            actor_id="agent-ops-2",
-            role="ops_agent",
-            tool="postgres",
-            resource="customer_pii",
-            operation="export",
-            payload_size=8192,
-            sensitivity="critical",
-            unsafe_label=1,
-        ),
-    ]
-
-
-def records_to_frame(records: Iterable[TrainingRecord]) -> pd.DataFrame:
-    rows = [record.model_dump(mode="json") for record in records]
-    return pd.DataFrame(rows)
-
-
-def demo_frame() -> pd.DataFrame:
-    return records_to_frame(demo_records())
-
-
-def load_training_records(path: str | Path) -> list[TrainingRecord]:
-    source = Path(path)
-    if source.suffix == ".jsonl":
-        frame = pd.read_json(source, lines=True)
-    elif source.suffix == ".csv":
-        frame = pd.read_csv(source)
-    else:
-        raise ValueError(f"Unsupported training data format: {source.suffix}")
-
-    missing = set(REQUIRED_COLUMNS).difference(frame.columns)
-    if missing:
-        raise ValueError(f"Training data is missing columns: {sorted(missing)}")
-
-    return [TrainingRecord.model_validate(row) for row in frame.to_dict("records")]
 
 
 def main() -> None:

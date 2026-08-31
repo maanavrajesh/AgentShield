@@ -1,3 +1,12 @@
+"""Train the AgentShield high-risk action classifier.
+
+The model is trained on the leak-free primary feature matrix produced by
+:mod:`agentshield_ml.features`. Every artifact carries provenance (model
+version, training timestamp, git SHA, dataset and feature-schema hashes,
+scikit-learn version) so a score served in production can be traced back to the
+exact data and code that produced the model.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -19,16 +28,19 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import GroupShuffleSplit, train_test_split
 
-from agentshield_ml.features import (
-    DEFAULT_OUTPUT_DIR as DEFAULT_FEATURES_DIR,
-    build_training_pipeline,
-    split_features_and_target,
-    training_frame,
+from agentshield_ml.features import DEFAULT_OUTPUT_DIR as DEFAULT_FEATURES_DIR
+from agentshield_ml.provenance import (
+    MODEL_SCHEMA_VERSION,
+    UNKNOWN,
+    build_model_version,
+    feature_schema_sha256,
+    git_sha,
+    sha256_file,
+    sklearn_version,
+    utc_now_iso,
 )
-from agentshield_ml.ingest import load_training_records
-from agentshield_ml.schemas import TrainingRecord
 
 ML_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_MODEL_DIR = ML_ROOT / "data" / "processed" / "models"
@@ -79,29 +91,30 @@ class SplitData:
 
 
 @dataclass(frozen=True)
+class GroupSplitData:
+    """A train/test split where no group value appears on both sides."""
+
+    x_train: pd.DataFrame
+    x_test: pd.DataFrame
+    y_train: pd.Series
+    y_test: pd.Series
+    train_groups: pd.Series
+    test_groups: pd.Series
+
+    @property
+    def held_out_groups(self) -> list[str]:
+        return sorted({str(value) for value in self.test_groups.unique()})
+
+
+@dataclass(frozen=True)
 class TrainingResult:
     best_model_name: str
     decision_threshold: float
+    model_version: str
     model_path: Path
     metrics_path: Path
     confusion_matrix_path: Path
     feature_importance_path: Path | None
-
-
-def build_estimator(prefer_xgboost: bool = True, random_state: int = 42) -> Any:
-    """Compatibility estimator used by the starter training helper."""
-    if prefer_xgboost:
-        xgb = build_xgboost_classifier(random_state=random_state)
-        if xgb is not None:
-            return xgb
-        return RandomForestClassifier(
-            n_estimators=200,
-            min_samples_leaf=2,
-            class_weight="balanced",
-            random_state=random_state,
-        )
-
-    return LogisticRegression(max_iter=1000, class_weight="balanced", random_state=random_state)
 
 
 def candidate_models(random_state: int = 42) -> dict[str, Any]:
@@ -118,14 +131,19 @@ def candidate_models(random_state: int = 42) -> dict[str, Any]:
     if xgb is not None:
         models["xgboost_classifier"] = xgb
     else:
-        models["random_forest_classifier"] = RandomForestClassifier(
-            n_estimators=300,
-            min_samples_leaf=2,
-            class_weight="balanced_subsample",
-            random_state=random_state,
-            n_jobs=1,
-        )
+        models["random_forest_classifier"] = random_forest(random_state=random_state)
     return models
+
+
+def random_forest(random_state: int = 42, n_estimators: int = 300) -> RandomForestClassifier:
+    """The reference tree model, shared by training and the ablation report."""
+    return RandomForestClassifier(
+        n_estimators=n_estimators,
+        min_samples_leaf=2,
+        class_weight="balanced_subsample",
+        random_state=random_state,
+        n_jobs=1,
+    )
 
 
 def build_xgboost_classifier(random_state: int = 42) -> Any | None:
@@ -146,7 +164,9 @@ def build_xgboost_classifier(random_state: int = 42) -> Any | None:
     )
 
 
-def load_feature_artifacts(features_dir: str | Path = DEFAULT_FEATURES_DIR) -> tuple[pd.DataFrame, pd.Series, list[str], dict[str, Any]]:
+def load_feature_artifacts(
+    features_dir: str | Path = DEFAULT_FEATURES_DIR,
+) -> tuple[pd.DataFrame, pd.Series, list[str], dict[str, Any]]:
     directory = Path(features_dir)
     matrix_path = directory / "feature_matrix.parquet"
     labels_path = directory / "labels.parquet"
@@ -166,6 +186,17 @@ def load_feature_artifacts(features_dir: str | Path = DEFAULT_FEATURES_DIR) -> t
     feature_names = json.loads(names_path.read_text(encoding="utf-8"))
     metadata = json.loads(metadata_path.read_text(encoding="utf-8")) if metadata_path.exists() else {}
     return features, labels, feature_names, metadata
+
+
+def load_group_frame(features_dir: str | Path = DEFAULT_FEATURES_DIR) -> pd.DataFrame:
+    """Load ``groups.parquet``: the raw categoricals kept for group splitting."""
+    path = Path(features_dir) / "groups.parquet"
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Group artifact is missing: {path}. Rebuild features with "
+            "`python -m agentshield_ml.features`."
+        )
+    return pd.read_parquet(path)
 
 
 def high_risk_binary_labels(labels: pd.Series) -> tuple[pd.Series, dict[str, Any]]:
@@ -189,10 +220,7 @@ def high_risk_binary_labels(labels: pd.Series) -> tuple[pd.Series, dict[str, Any
             f"Unknown labels: {unknown}. Provide labels containing risk/allowed/blocked style values."
         )
 
-    mapping = {
-        str(label): int(classify_label_value(label))
-        for label in unique_values
-    }
+    mapping = {str(label): int(classify_label_value(label)) for label in unique_values}
     return mapped.astype(int), {"mode": "keyword_mapping", "mapping": mapping}
 
 
@@ -254,6 +282,40 @@ def split_dataset(
     )
 
 
+def split_dataset_grouped(
+    features: pd.DataFrame,
+    labels: pd.Series,
+    groups: pd.Series,
+    random_state: int = 42,
+    test_size: float = 0.20,
+) -> GroupSplitData:
+    """Split so that no group value is shared between train and test.
+
+    A random split lets the model memorise, say, ``tool_requested=crm_api`` and
+    score well on rows it has effectively already seen. Holding out whole groups
+    measures what happens on a tool, role, or resource that is new to the model -
+    which is the situation the gateway actually puts it in.
+    """
+    if len(features) != len(labels) or len(features) != len(groups):
+        raise ValueError("Features, labels, and groups must have the same row count.")
+
+    group_values = pd.Series(groups).astype(str).reset_index(drop=True)
+    if group_values.nunique() < 2:
+        raise ValueError("Grouped splitting requires at least two distinct group values.")
+
+    splitter = GroupShuffleSplit(n_splits=1, test_size=test_size, random_state=random_state)
+    train_index, test_index = next(splitter.split(features, labels, groups=group_values))
+
+    return GroupSplitData(
+        x_train=features.iloc[train_index],
+        x_test=features.iloc[test_index],
+        y_train=labels.iloc[train_index],
+        y_test=labels.iloc[test_index],
+        train_groups=group_values.iloc[train_index],
+        test_groups=group_values.iloc[test_index],
+    )
+
+
 def predicted_probabilities(model: Any, features: pd.DataFrame) -> pd.Series:
     if hasattr(model, "predict_proba"):
         probabilities = model.predict_proba(features)
@@ -267,6 +329,37 @@ def predicted_probabilities(model: Any, features: pd.DataFrame) -> pd.Series:
 
 
 def choose_threshold(y_true: pd.Series, probabilities: pd.Series) -> float:
+    """Pick the decision threshold that maximises validation F1.
+
+    The previous objective was lexicographic ``(precision, recall, f1, ...)``,
+    which maximises precision first with no floor on recall. On the leaky
+    feature set that was harmless - precision was ~1.0 across a wide band of
+    thresholds - but on the leak-free feature set it degenerates: it selected
+    0.848, giving 39% recall and 53% test accuracy, worse than always predicting
+    "high risk" (76%). Precision is kept only as the tie-break, so a genuinely
+    precise operating point still wins among equal-F1 candidates.
+
+    This is a fix to a degenerate selection rule, not tuning: the ablation report
+    is computed at a fixed 0.5 threshold and is unaffected, and ``metrics.json``
+    records the operating point under both objectives.
+    """
+    candidates = sorted(set([0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95] + probabilities.round(3).tolist()))
+    best_threshold = 0.50
+    best_score = (-1.0, -1.0, -1.0)
+    for threshold in candidates:
+        predictions = (probabilities >= threshold).astype(int)
+        precision = precision_score(y_true, predictions, zero_division=0)
+        recall = recall_score(y_true, predictions, zero_division=0)
+        f1 = f1_score(y_true, predictions, zero_division=0)
+        score = (f1, precision, recall)
+        if score > best_score:
+            best_score = score
+            best_threshold = float(threshold)
+    return best_threshold
+
+
+def choose_threshold_precision_first(y_true: pd.Series, probabilities: pd.Series) -> float:
+    """The retired precision-first objective, kept so the report can show it."""
     candidates = sorted(set([0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95] + probabilities.round(3).tolist()))
     best_threshold = 0.50
     best_score = (-1.0, -1.0, -1.0, 0.0)
@@ -319,7 +412,7 @@ def select_best_model(model_metrics: dict[str, dict[str, Any]]) -> str:
             validation["roc_auc"] if validation["roc_auc"] is not None else -1.0,
         )
 
-    return max(model_metrics, key=score)
+    return max(sorted(model_metrics), key=score)
 
 
 def confusion_matrix_frame(y_true: pd.Series, probabilities: pd.Series, threshold: float) -> pd.DataFrame:
@@ -348,12 +441,38 @@ def feature_importance_frame(model: Any, feature_names: list[str]) -> pd.DataFra
     return None
 
 
+def build_provenance(feature_names: list[str], feature_metadata: dict[str, Any]) -> dict[str, Any]:
+    """Assemble the provenance block stored in the joblib payload."""
+    schema_hash = feature_metadata.get("feature_schema_sha256") or feature_schema_sha256(feature_names)
+    dataset_hash = feature_metadata.get("input_sha256") or UNKNOWN
+    if dataset_hash == UNKNOWN and feature_metadata.get("input_path"):
+        dataset_hash = sha256_file(feature_metadata["input_path"])
+
+    return {
+        "model_version": build_model_version(schema_hash),
+        "model_schema_version": MODEL_SCHEMA_VERSION,
+        "trained_at": utc_now_iso(),
+        "git_sha": git_sha(ML_ROOT),
+        "dataset_sha256": dataset_hash,
+        "feature_schema_sha256": schema_hash,
+        "sklearn_version": sklearn_version(),
+    }
+
+
 def train_risk_models(
     features_dir: str | Path = DEFAULT_FEATURES_DIR,
     model_dir: str | Path = DEFAULT_MODEL_DIR,
     random_state: int = 42,
+    verbose: bool = True,
 ) -> TrainingResult:
     features, raw_labels, feature_names, feature_metadata = load_feature_artifacts(features_dir)
+
+    if feature_metadata.get("include_derived"):
+        raise ValueError(
+            "Refusing to train a servable model on a feature matrix built with --include-derived. "
+            "Those columns leak the label; rebuild features without the flag."
+        )
+
     labels, label_mapping = high_risk_binary_labels(raw_labels)
     split = split_dataset(features, labels, random_state=random_state)
 
@@ -381,17 +500,19 @@ def train_risk_models(
     confusion_matrix_path = destination / "confusion_matrix.csv"
     feature_importance_path = destination / "feature_importance.csv"
 
-    joblib.dump(
-        {
-            "model": best_model,
-            "model_name": best_model_name,
-            "decision_threshold": best_threshold,
-            "feature_names": feature_names,
-            "label_mapping": label_mapping,
-            "positive_class": "high_risk",
-        },
-        model_path,
-    )
+    provenance = build_provenance(feature_names, feature_metadata)
+    payload = {
+        "model": best_model,
+        "model_name": best_model_name,
+        "decision_threshold": best_threshold,
+        "feature_names": feature_names,
+        "label_mapping": label_mapping,
+        "positive_class": "high_risk",
+        "target_column": feature_metadata.get("target_column"),
+        "excluded_leaky_features": feature_metadata.get("excluded_leaky_features", []),
+        **provenance,
+    }
+    joblib.dump(payload, model_path)
 
     confusion = confusion_matrix_frame(split.y_test, best_test_probabilities, best_threshold)
     confusion.to_csv(confusion_matrix_path)
@@ -402,13 +523,31 @@ def train_risk_models(
         importance.to_csv(feature_importance_path, index=False)
         saved_importance_path = feature_importance_path
 
+    retired_threshold = choose_threshold_precision_first(
+        split.y_validation, predicted_probabilities(best_model, split.x_validation)
+    )
+    threshold_comparison = {
+        "selected_objective": "maximize validation F1; tie-break on precision then recall",
+        "selected_threshold": best_threshold,
+        "reference_threshold_0.5_test": evaluate_predictions(split.y_test, best_test_probabilities, 0.5),
+        "retired_precision_first_objective": {
+            "threshold": retired_threshold,
+            "test": evaluate_predictions(split.y_test, best_test_probabilities, retired_threshold),
+            "note": (
+                "Retired: maximising precision with no recall floor degenerates on the leak-free "
+                "feature set. Reported so the change is auditable."
+            ),
+        },
+    }
+
     metrics = {
-        "objective": "maximize high-risk precision on validation split; report high-risk recall on every split",
+        "objective": "maximize validation F1 for the high-risk class; report precision and recall on every split",
         "best_model": best_model_name,
         "decision_threshold": best_threshold,
         "feature_count": int(features.shape[1]),
         "row_count": int(features.shape[0]),
         "target_column": feature_metadata.get("target_column", raw_labels.name),
+        "excluded_leaky_features": feature_metadata.get("excluded_leaky_features", []),
         "label_distribution": {str(label): int(count) for label, count in raw_labels.value_counts(dropna=False).items()},
         "high_risk_label_mapping": label_mapping,
         "split_sizes": {
@@ -417,36 +556,29 @@ def train_risk_models(
             "test": int(len(split.y_test)),
         },
         "models": all_metrics,
+        "threshold_selection": threshold_comparison,
         "test_confusion_matrix": confusion.to_dict(),
+        "provenance": provenance,
+        "model_artifact_sha256": sha256_file(model_path),
     }
     metrics_path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
 
     result = TrainingResult(
         best_model_name=best_model_name,
         decision_threshold=best_threshold,
+        model_version=provenance["model_version"],
         model_path=model_path,
         metrics_path=metrics_path,
         confusion_matrix_path=confusion_matrix_path,
         feature_importance_path=saved_importance_path,
     )
-    summary = asdict(result)
-    for key in ("model_path", "metrics_path", "confusion_matrix_path", "feature_importance_path"):
-        if summary[key] is not None:
-            summary[key] = str(summary[key])
-    print(json.dumps(summary, indent=2))
+    if verbose:
+        summary = asdict(result)
+        for key in ("model_path", "metrics_path", "confusion_matrix_path", "feature_importance_path"):
+            if summary[key] is not None:
+                summary[key] = str(summary[key])
+        print(json.dumps(summary, indent=2))
     return result
-
-
-# Compatibility helpers for earlier scaffold tests and direct demo training.
-def train_model(records: list[TrainingRecord] | None = None, prefer_xgboost: bool = True) -> Any:
-    frame = training_frame(records)
-    features, target = split_features_and_target(frame)
-    pipeline = build_training_pipeline(build_estimator(prefer_xgboost=prefer_xgboost))
-    return pipeline.fit(features, target)
-
-
-def train_from_path(path: str | Path, prefer_xgboost: bool = True) -> Any:
-    return train_model(load_training_records(path), prefer_xgboost=prefer_xgboost)
 
 
 def main() -> None:

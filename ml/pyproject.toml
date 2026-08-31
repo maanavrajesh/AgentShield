@@ -10,11 +10,27 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
   "fastapi>=0.115",
-  "joblib>=1.4",
-  "pandas>=2.2",
+  # joblib is the serializer for the model artifact. The pickle format is
+  # stable within a major version; bound the major so a 2.x release cannot
+  # silently change how artifacts are read.
+  "joblib>=1.4,<2",
+  # numpy is imported directly (service, train, group_eval) and its arrays are
+  # embedded in the model pickle, so it is a direct dependency, not a
+  # transitive one. Bounded at the major version for the same reason as joblib.
+  "numpy>=2.0,<3",
+  "pandas>=2.2,<3",
   "pyarrow>=15.0",
   "pydantic>=2.7",
-  "scikit-learn>=1.4",
+  # PINNED TO A MINOR RANGE ON PURPOSE. Estimators are unpickled from
+  # best_model.joblib and preprocessing_pipeline.joblib at service start.
+  # scikit-learn does not support unpickling an estimator across a minor
+  # version: it emits InconsistentVersionWarning and the loaded object may be
+  # subtly wrong rather than failing outright, which would produce wrong risk
+  # scores with no error. An open floor (">=1.4") let a fresh install resolve a
+  # newer minor than the artifacts were trained with. Raise this range and
+  # retrain together; the service also verifies the recorded version at load
+  # and refuses to serve on a minor mismatch.
+  "scikit-learn>=1.8,<1.9",
   "uvicorn>=0.30"
 ]
 
@@ -23,13 +39,22 @@ dev = [
   "httpx>=0.27",
   "pytest>=8.0"
 ]
+explain = [
+  # TreeSHAP attribution for /score. Optional: shap ships compiled extensions
+  # and does not build on every Python version. Without it the service falls
+  # back to global-importance ranking and says so in `attribution_method`.
+  "shap>=0.44"
+]
 xgboost = [
   "xgboost>=2.0"
 ]
 
 [project.scripts]
+agentshield-ingest = "agentshield_ml.ingest:main"
+agentshield-features = "agentshield_ml.features:main"
 agentshield-train = "agentshield_ml.train:main"
-agentshield-export-model = "agentshield_ml.export_model:main"
+agentshield-ablation = "agentshield_ml.ablation:main"
+agentshield-group-eval = "agentshield_ml.group_eval:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
