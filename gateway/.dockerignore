@@ -1,0 +1,31 @@
+# Build context for the Go gateway image is ./gateway.
+# Keep it to source, go.mod/go.sum, migrations/ and config/.
+
+# Version control / tooling
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+
+# Compiled output
+bin/
+gateway
+server
+*.exe
+*.test
+*.out
+coverage.out
+*.prof
+*.pprof
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Docs and notes never needed by the build
+*.md
+docs/
