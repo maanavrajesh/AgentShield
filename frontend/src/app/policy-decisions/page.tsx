@@ -1,9 +1,12 @@
 import { DecisionBadge, EmptyState, Notice, PageHeader, RiskMeter } from "@/components/ui";
-import { fetchAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
+import { MAX_AUDIT_EVENT_LIMIT, fetchRecentAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
 import { formatDate, policyDecisionRows, shortHash } from "@/lib/metrics";
 
+// Policy rows are derived from a bounded recent window of audit events.
+const POLICY_WINDOW = MAX_AUDIT_EVENT_LIMIT;
+
 export default async function PolicyDecisionsPage() {
-  const result = await fetchAuditEvents();
+  const result = await fetchRecentAuditEvents(POLICY_WINDOW);
   const rows = policyDecisionRows(result.data?.events ?? []);
 
   return (

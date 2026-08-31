@@ -1,0 +1,33 @@
+# Build context for the Next.js image is ./frontend.
+# node_modules and .next are rebuilt inside the image; shipping the host copies
+# would be slow and can poison the build with platform-specific binaries.
+
+node_modules/
+.next/
+out/
+.turbo/
+.vercel/
+*.tsbuildinfo
+
+# Version control / tooling
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+
+# Local environment
+.env
+.env.*
+!.env.example
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Logs
+npm-debug.log*
+yarn-error.log*

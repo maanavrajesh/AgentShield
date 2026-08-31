@@ -1,0 +1,42 @@
+# Build context for the ML image is ./ml.
+# The whole directory is copied (pyproject.toml declares README.md), so keep
+# heavy or irrelevant paths out of the context here.
+
+# Version control / tooling
+.git
+.gitignore
+.github
+.dockerignore
+Dockerfile
+
+# Datasets and trained artifacts: mounted at runtime, never baked in.
+data/
+notebooks/
+.ipynb_checkpoints/
+
+# Python build/caches
+__pycache__/
+*.py[cod]
+*.egg-info/
+*.egg
+build/
+dist/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
+htmlcov/
+.tox/
+.nox/
+.venv/
+venv/
+env/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+Thumbs.db

@@ -1,10 +1,16 @@
 import { DecisionBadge, EmptyState, HashValue, Notice, PageHeader, RiskMeter } from "@/components/ui";
-import { fetchAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
-import { formatDate, recentEvents } from "@/lib/metrics";
+import { DEFAULT_AUDIT_EVENT_LIMIT, fetchRecentAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
+import { formatDate, formatNumber } from "@/lib/metrics";
+
+const PAGE_SIZE = DEFAULT_AUDIT_EVENT_LIMIT;
 
 export default async function AuditEventsPage() {
-  const result = await fetchAuditEvents();
-  const events = recentEvents(result.data?.events ?? [], 100);
+  // One bounded page from the head of the chain, newest first, not the whole
+  // audit table. The gateway already sorted and limited it, so the rows are
+  // rendered in the order it returned them: chain order is authoritative here,
+  // and re-sorting on the client-supplied `timestamp` could disagree with it.
+  const result = await fetchRecentAuditEvents(PAGE_SIZE);
+  const events = result.data?.events ?? [];
 
   return (
     <>
@@ -19,6 +25,10 @@ export default async function AuditEventsPage() {
 
       {events.length > 0 ? (
         <section className="panel">
+          <div className="panel-header">
+            <h2>Newest {formatNumber(events.length)} events</h2>
+            <span>page size {formatNumber(PAGE_SIZE)}</span>
+          </div>
           <div className="table-wrap">
             <table>
               <thead>

@@ -1,0 +1,132 @@
+# AgentShield local stack: Postgres -> ML scorer -> Go gateway -> Next.js dashboard.
+#
+# Host ports are overridable so the stack does not collide with a locally
+# installed Postgres or another service already on 8080:
+#   AGENTSHIELD_GATEWAY_HOST_PORT   (default 18080)
+#   AGENTSHIELD_POSTGRES_HOST_PORT  (default 15432)
+#   AGENTSHIELD_ML_HOST_PORT        (default 8081)
+#   AGENTSHIELD_FRONTEND_HOST_PORT  (default 3000)
+
+name: agentshield
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${AGENTSHIELD_POSTGRES_USER:-agentshield}
+      POSTGRES_PASSWORD: ${AGENTSHIELD_POSTGRES_PASSWORD:-agentshield}
+      POSTGRES_DB: ${AGENTSHIELD_POSTGRES_DB:-agentshield}
+      POSTGRES_INITDB_ARGS: "--encoding=UTF8"
+    ports:
+      - "${AGENTSHIELD_POSTGRES_HOST_PORT:-15432}:5432"
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - pg_isready -U "${AGENTSHIELD_POSTGRES_USER:-agentshield}" -d "${AGENTSHIELD_POSTGRES_DB:-agentshield}"
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  ml-service:
+    build:
+      context: ./ml
+      dockerfile: Dockerfile
+    image: agentshield/ml-service:dev
+    restart: unless-stopped
+    environment:
+      # Paths point into the bind mount below, so retraining on the host is
+      # picked up by restarting the container instead of rebuilding the image.
+      AGENTSHIELD_MODEL_PATH: /app/data/processed/models/best_model.joblib
+      AGENTSHIELD_PREPROCESSOR_PATH: /app/data/processed/features/preprocessing_pipeline.joblib
+      AGENTSHIELD_FEATURE_IMPORTANCE_PATH: /app/data/processed/models/feature_importance.csv
+      # Scoring is CPU-bound sklearn inference under the GIL, so one worker
+      # caps the whole gateway at ~25 req/s. Each worker loads its own copy of
+      # the model (~8 MB), so scale this against memory, not core count.
+      AGENTSHIELD_ML_WORKERS: ${AGENTSHIELD_ML_WORKERS:-4}
+    volumes:
+      - ./ml/data:/app/data:ro
+    ports:
+      - "${AGENTSHIELD_ML_HOST_PORT:-8081}:8081"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import urllib.request; urllib.request.urlopen('http://127.0.0.1:8081/health', timeout=4)
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 20s
+
+  gateway:
+    build:
+      context: ./gateway
+      dockerfile: Dockerfile
+    image: agentshield/gateway:dev
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      ml-service:
+        condition: service_healthy
+    environment:
+      AGENTSHIELD_ENV: development
+      AGENTSHIELD_ADDR: ":8080"
+      AGENTSHIELD_DATABASE_URL: postgres://${AGENTSHIELD_POSTGRES_USER:-agentshield}:${AGENTSHIELD_POSTGRES_PASSWORD:-agentshield}@postgres:5432/${AGENTSHIELD_POSTGRES_DB:-agentshield}?sslmode=disable
+      AGENTSHIELD_MODEL_SERVICE_URL: http://ml-service:8081
+      AGENTSHIELD_MODEL_TIMEOUT: ${AGENTSHIELD_MODEL_TIMEOUT:-2s}
+      AGENTSHIELD_POLICY_PATH: /app/config/policies.yaml
+      AGENTSHIELD_MIGRATIONS_PATH: /app/migrations
+      # Dev-only value. Must not be "local-development-only": the production
+      # gate rejects that string. Override for anything non-local.
+      AGENTSHIELD_AUDIT_PSEUDONYM_SECRET: ${AGENTSHIELD_AUDIT_PSEUDONYM_SECRET:-dev-only-pseudonym-secret-2f8c1a}
+      AGENTSHIELD_GATEWAY_VERSION: ${AGENTSHIELD_GATEWAY_VERSION:-0.1.0-dev}
+      AGENTSHIELD_MAX_CLOCK_SKEW: ${AGENTSHIELD_MAX_CLOCK_SKEW:-5m}
+      AGENTSHIELD_MAX_OOV_RATIO: ${AGENTSHIELD_MAX_OOV_RATIO:-0.5}
+    ports:
+      - "${AGENTSHIELD_GATEWAY_HOST_PORT:-18080}:8080"
+    healthcheck:
+      test:
+        - CMD
+        - /usr/bin/busybox
+        - wget
+        - --quiet
+        - --spider
+        - http://127.0.0.1:8080/ready
+      interval: 10s
+      timeout: 3s
+      retries: 6
+      start_period: 20s
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    image: agentshield/frontend:dev
+    restart: unless-stopped
+    depends_on:
+      # Started, not healthy: the dashboard renders a "gateway unavailable"
+      # notice on its own rather than failing to boot.
+      gateway:
+        condition: service_started
+    environment:
+      NODE_ENV: production
+      NEXT_TELEMETRY_DISABLED: "1"
+      # Server-side only (RSC fetches run inside the container network).
+      AGENTSHIELD_GATEWAY_URL: http://gateway:8080
+    ports:
+      - "${AGENTSHIELD_FRONTEND_HOST_PORT:-3000}:3000"
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1:3000/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+volumes:
+  postgres-data:
+    driver: local

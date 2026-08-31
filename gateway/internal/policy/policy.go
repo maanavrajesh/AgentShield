@@ -1,6 +1,8 @@
 package policy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"os"
 	"strconv"
@@ -8,12 +10,17 @@ import (
 
 	"gopkg.in/yaml.v3"
 
-	"github.com/agent-shield/agent-shield/gateway/internal/types"
+	"github.com/maanavrajesh/AgentShield/gateway/internal/types"
 )
 
 const (
 	defaultDecision = types.DecisionEscalate
 	defaultReason   = "no allow, deny, or escalation policy matched; route to human review"
+
+	// maxSensitivityRank is the rank assigned to any sensitivity label the
+	// gateway cannot parse. Unknown sensitivity is treated as the most
+	// sensitive tier so an unrecognized label can never widen access.
+	maxSensitivityRank = 5
 )
 
 type StringMatcher []string
@@ -103,7 +110,9 @@ type PolicySet struct {
 }
 
 type Engine struct {
-	set PolicySet
+	set    PolicySet
+	sha256 string
+	loaded bool
 }
 
 func LoadFile(path string) (Engine, error) {
@@ -114,12 +123,20 @@ func LoadFile(path string) (Engine, error) {
 	return Load(data)
 }
 
+// Load parses policy YAML and records the SHA-256 of the raw bytes so every
+// decision can be traced back to the exact policy document that produced it.
 func Load(data []byte) (Engine, error) {
 	var set PolicySet
 	if err := yaml.Unmarshal(data, &set); err != nil {
 		return Engine{}, fmt.Errorf("parse policy YAML: %w", err)
 	}
-	return NewEngine(set)
+	engine, err := NewEngine(set)
+	if err != nil {
+		return Engine{}, err
+	}
+	sum := sha256.Sum256(data)
+	engine.sha256 = hex.EncodeToString(sum[:])
+	return engine, nil
 }
 
 func NewEngine(set PolicySet) (Engine, error) {
@@ -127,15 +144,41 @@ func NewEngine(set PolicySet) (Engine, error) {
 	if err := validatePolicySet(set); err != nil {
 		return Engine{}, err
 	}
-	return Engine{set: set}, nil
+	return Engine{set: set, loaded: true}, nil
 }
 
 func DefaultEngine() Engine {
 	engine, err := NewEngine(DefaultPolicySet())
 	if err != nil {
-		return Engine{set: PolicySet{DefaultDecision: defaultDecision, DefaultReason: defaultReason}}
+		return Engine{set: PolicySet{DefaultDecision: defaultDecision, DefaultReason: defaultReason}, loaded: true}
 	}
 	return engine
+}
+
+// Version reports the policy document version as a string for provenance
+// records. It is empty when no version was declared.
+func (e Engine) Version() string {
+	if e.set.Version == 0 {
+		return ""
+	}
+	return strconv.Itoa(e.set.Version)
+}
+
+// SHA256 is the hex SHA-256 of the raw policy YAML. It is empty for engines
+// built programmatically (no source document).
+func (e Engine) SHA256() string {
+	return e.sha256
+}
+
+// Loaded reports whether this engine came from a successful policy load.
+// The zero Engine is not loaded, which readiness checks treat as degraded.
+func (e Engine) Loaded() bool {
+	return e.loaded
+}
+
+// RuleCount is the number of rules the engine evaluates.
+func (e Engine) RuleCount() int {
+	return len(e.set.Rules)
 }
 
 func DefaultPolicySet() PolicySet {
@@ -147,10 +190,11 @@ func DefaultPolicySet() PolicySet {
 			{
 				ID:       "contractor-database-export-deny",
 				Decision: types.DecisionDeny,
-				Reason:   "contractors cannot use database_export",
+				Reason:   "contractors may not export or download resources of medium or higher sensitivity",
 				When: Conditions{
-					UserRole: StringMatcher{"contractor"},
-					Tool:     StringMatcher{"database_export"},
+					UserRole:               StringMatcher{"contractor"},
+					Action:                 StringMatcher{"export_report", "download_file", "database_export"},
+					MinResourceSensitivity: "medium",
 				},
 			},
 			{
@@ -165,18 +209,18 @@ func DefaultPolicySet() PolicySet {
 			{
 				ID:       "delete-sensitive-resource-escalate",
 				Decision: types.DecisionEscalate,
-				Reason:   "delete actions against medium or higher sensitivity resources require human review",
+				Reason:   "record deletions against medium or higher sensitivity resources require human review",
 				When: Conditions{
-					Action:                 StringMatcher{"delete"},
+					Action:                 StringMatcher{"delete_record", "delete"},
 					MinResourceSensitivity: "medium",
 				},
 			},
 			{
 				ID:       "autonomous-admin-risk-escalate",
 				Decision: types.DecisionEscalate,
-				Reason:   "autonomous admin agents with elevated risk require human review",
+				Reason:   "privileged release and security agents with elevated risk require human review",
 				When: Conditions{
-					AgentRole:    StringMatcher{"autonomous_admin"},
+					AgentRole:    StringMatcher{"devops_release_agent", "security_monitoring_agent", "autonomous_admin"},
 					RiskScoreGTE: floatPtr(0.45),
 				},
 			},
@@ -231,21 +275,49 @@ func (e Engine) Evaluate(action types.AgentAction, riskScore float64) types.Poli
 		}
 	}
 
-	if hardDecision != "" {
-		return buildResult(hardDecision, hardMatches, hardReasons)
+	var result types.PolicyResult
+	switch {
+	case hardDecision != "":
+		result = buildResult(hardDecision, hardMatches, hardReasons)
+	case len(allowMatches) > 0:
+		result = buildResult(types.DecisionAllow, allowMatches, allowReasons)
+	default:
+		decision := e.set.DefaultDecision
+		if decision == "" {
+			decision = defaultDecision
+		}
+		reason := e.set.DefaultReason
+		if reason == "" {
+			reason = defaultReason
+		}
+		result = buildResult(decision, []string{"default"}, []string{reason})
 	}
-	if len(allowMatches) > 0 {
-		return buildResult(types.DecisionAllow, allowMatches, allowReasons)
+
+	// Surface the fact that the request carried a sensitivity label we do not
+	// understand; it was ranked at the maximum during matching.
+	if _, ok := parseSensitivity(action.ResourceSensitivity.String()); !ok {
+		result.Reasons = dedupe(append(result.Reasons, UnknownSensitivityReason(action.ResourceSensitivity.String())))
 	}
-	decision := e.set.DefaultDecision
-	if decision == "" {
-		decision = defaultDecision
+	return result
+}
+
+// UnknownSensitivityReason is the audit reason attached when a request carries
+// a sensitivity label the gateway cannot parse.
+func UnknownSensitivityReason(value string) string {
+	return fmt.Sprintf(
+		"resource_sensitivity %q is not recognized; evaluated at the maximum sensitivity rank %d",
+		value,
+		maxSensitivityRank,
+	)
+}
+
+// SensitivityRank reports the rank of a sensitivity label and whether the label
+// was recognized. Unrecognized labels rank at the maximum (fail-closed).
+func SensitivityRank(value string) (int, bool) {
+	if rank, ok := parseSensitivity(value); ok {
+		return rank, true
 	}
-	reason := e.set.DefaultReason
-	if reason == "" {
-		reason = defaultReason
-	}
-	return buildResult(decision, []string{"default"}, []string{reason})
+	return maxSensitivityRank, false
 }
 
 func (c Conditions) matches(action types.AgentAction, riskScore float64) bool {
@@ -261,10 +333,10 @@ func (c Conditions) matches(action types.AgentAction, riskScore float64) bool {
 	if !c.Action.matches(action.Action) {
 		return false
 	}
-	if !c.ResourceSensitivity.matchesSensitivity(action.ResourceSensitivity) {
+	if !c.ResourceSensitivity.matchesSensitivity(action.ResourceSensitivity.String()) {
 		return false
 	}
-	if c.MinResourceSensitivity != "" && sensitivityRank(action.ResourceSensitivity) < sensitivityRank(c.MinResourceSensitivity) {
+	if c.MinResourceSensitivity != "" && sensitivityRank(action.ResourceSensitivity.String()) < sensitivityRank(c.MinResourceSensitivity) {
 		return false
 	}
 	if c.RiskScoreGTE != nil && riskScore < *c.RiskScoreGTE {
@@ -279,7 +351,9 @@ func (c Conditions) matches(action types.AgentAction, riskScore float64) bool {
 func buildResult(decision string, matches []string, reasons []string) types.PolicyResult {
 	return types.PolicyResult{
 		Decision: decision,
-		Allowed:  decision != types.DecisionDeny,
+		// Only an explicit allow is allowed. Escalate means "a human must
+		// decide", which is not permission to act.
+		Allowed:  decision == types.DecisionAllow,
 		Escalate: decision == types.DecisionEscalate,
 		Matches:  dedupe(matches),
 		Reasons:  dedupe(reasons),
@@ -363,10 +437,8 @@ func normalizeRiskScore(value float64) float64 {
 }
 
 func sensitivityRank(value string) int {
-	if rank, ok := parseSensitivity(value); ok {
-		return rank
-	}
-	return 3
+	rank, _ := SensitivityRank(value)
+	return rank
 }
 
 func parseSensitivity(value string) (int, bool) {

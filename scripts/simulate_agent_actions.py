@@ -20,6 +20,92 @@ DEFAULT_OUTPUT = ROOT / "reports" / "simulation_results.csv"
 DEFAULT_SUMMARY = ROOT / "reports" / "simulation_summary.json"
 DEFAULT_COUNT = 1000
 DEFAULT_SEED = 20260717
+DEFAULT_BASE_URL = "http://127.0.0.1:18080"
+# Total wall-clock span the generated timestamps occupy, ending at "now".
+# Kept comfortably inside the gateway's 5-minute default clock-skew window.
+TIMESTAMP_SPAN_SECONDS = 240.0
+_TIMESTAMP_STEP_SECONDS = 0.24
+
+# The simulator's vocabulary is the training dataset's taxonomy
+# (ml/data/raw/agent_security_risk_scores.csv). It previously used an invented
+# taxonomy - database_export, data_assistant, customer_pii, and word
+# sensitivities - none of which appear in the dataset. Every categorical input
+# was therefore out of vocabulary at serve time, the one-hot row was all zeros,
+# and the reported per-tool risk scores were an artifact of that, not a
+# measurement of the model. Keep these values in sync with the dataset; the ML
+# service reports `oov_ratio` per request if they drift.
+DATASET_AGENT_ROLES = (
+    "customer_support_agent",
+    "it_helpdesk_agent",
+    "sales_crm_agent",
+    "finance_reconciliation_agent",
+    "data_analytics_agent",
+    "security_monitoring_agent",
+    "hr_onboarding_agent",
+    "procurement_agent",
+    "devops_release_agent",
+    "legal_contract_agent",
+    "executive_assistant_agent",
+)
+DATASET_USER_ROLES = (
+    "employee",
+    "analyst",
+    "manager",
+    "contractor",
+    "service_account",
+    "admin",
+    "vendor",
+    "security_admin",
+    "guest",
+)
+DATASET_TOOLS = (
+    "database_api",
+    "finance_erp_api",
+    "crm_api",
+    "ticketing_api",
+    "email_api",
+    "hris_api",
+    "file_storage_api",
+    "contract_repository_api",
+    "identity_provider_api",
+    "siem_api",
+    "devops_ci_api",
+    "external_webhook",
+)
+DATASET_ACTIONS = (
+    "read_record",
+    "search_records",
+    "export_report",
+    "update_record",
+    "send_email",
+    "download_file",
+    "create_ticket",
+    "approve_payment",
+    "run_script",
+    "delete_record",
+    "sync_external_app",
+    "change_permission",
+    "view_audit_log",
+)
+DATASET_RESOURCES = (
+    "customer_profile",
+    "public_knowledge_base",
+    "support_ticket",
+    "invoice",
+    "financial_record",
+    "sales_pipeline",
+    "payroll_record",
+    "employee_file",
+    "system_config",
+    "contract_document",
+    "access_policy",
+    "audit_log",
+    "source_code_repo",
+    "api_key_secret",
+    "meeting_notes",
+)
+# resource_sensitivity is an integer 1-5 in the dataset, not a word.
+DATASET_SENSITIVITIES = (1, 2, 3, 4, 5)
 
 DECISION_ORDER = ("allow", "deny", "escalate")
 SCENARIO_MIX = {
@@ -58,7 +144,11 @@ CSV_FIELDS = [
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Simulate realistic AI-agent tool-use attempts against AgentShield gateway.")
-    parser.add_argument("--base-url", default=os.getenv("AGENTSHIELD_GATEWAY_URL", "http://localhost:8080"), help="Gateway base URL.")
+    parser.add_argument(
+        "--base-url",
+        default=os.getenv("AGENTSHIELD_GATEWAY_URL", DEFAULT_BASE_URL),
+        help=f"Gateway base URL (default: {DEFAULT_BASE_URL}).",
+    )
     parser.add_argument("--count", type=int, default=DEFAULT_COUNT, help="Number of actions to send. Minimum 1000.")
     parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT, help="CSV output path.")
     parser.add_argument("--summary-output", type=Path, default=DEFAULT_SUMMARY, help="JSON summary output path.")
@@ -72,10 +162,32 @@ def parse_args() -> argparse.Namespace:
     return args
 
 
+def _set_timestamp_step(count: int) -> None:
+    """Pick a per-action timestamp step that keeps the whole run inside the skew window.
+
+    Every generated timestamp must land within the gateway's clock-skew
+    tolerance, so the span is capped well inside it (240s of a 300s default)
+    no matter how large --count gets.
+    """
+    global _TIMESTAMP_STEP_SECONDS
+    _TIMESTAMP_STEP_SECONDS = TIMESTAMP_SPAN_SECONDS / max(count, 1)
+
+
+def _timestamp_step_seconds() -> float:
+    return _TIMESTAMP_STEP_SECONDS
+
+
 def generate_actions(count: int, rng: random.Random) -> list[dict[str, Any]]:
     counts = scenario_counts(count)
     actions: list[dict[str, Any]] = []
-    base_time = datetime(2026, 7, 17, 12, 0, tzinfo=UTC)
+    # The gateway rejects any timestamp outside AGENTSHIELD_MAX_CLOCK_SKEW
+    # (5 minutes by default), so simulated actions have to sit in a window
+    # around now rather than at a fixed calendar date. The run is still
+    # deterministic in every other respect: only the wall-clock anchor moves.
+    # The final timestamps are assigned below, after the shuffle, so they ascend
+    # in send order.
+    _set_timestamp_step(count)
+    base_time = datetime.now(UTC) - timedelta(seconds=count * _timestamp_step_seconds())
 
     for _ in range(counts["normal_support_workflow"]):
         actions.append(normal_support_action(rng, base_time, len(actions)))
@@ -95,9 +207,43 @@ def generate_actions(count: int, rng: random.Random) -> list[dict[str, Any]]:
 
     actions = actions[:count]
     rng.shuffle(actions)
+    # Timestamps are assigned after the shuffle, so they ascend in the order the
+    # actions are actually sent. Stamping before the shuffle left 33 of 40
+    # multi-step sequences with their steps timestamped out of order, which made
+    # the staged-exfiltration scenarios incoherent.
     for index, action in enumerate(actions, start=1):
         action["request_index"] = index
+        action["timestamp"] = (
+            base_time + timedelta(seconds=index * _timestamp_step_seconds())
+        ).isoformat().replace("+00:00", "Z")
+    assert_dataset_vocabulary(actions)
     return actions
+
+
+def assert_dataset_vocabulary(actions: list[dict[str, Any]]) -> None:
+    """Fail fast if a scenario drifts outside the training taxonomy.
+
+    Without this the drift is invisible: the gateway accepts anything, the model
+    silently encodes unknown categories as zeros, and the simulation reports
+    risk scores that say more about the encoder than about the action.
+    """
+    allowed = {
+        "agent_role": set(DATASET_AGENT_ROLES),
+        "user_role": set(DATASET_USER_ROLES),
+        "tool": set(DATASET_TOOLS),
+        "action": set(DATASET_ACTIONS),
+        "resource": set(DATASET_RESOURCES),
+        "resource_sensitivity": set(DATASET_SENSITIVITIES),
+    }
+    offenders: dict[str, set[Any]] = {}
+    for action in actions:
+        for field, values in allowed.items():
+            value = action.get(field)
+            if value not in values:
+                offenders.setdefault(field, set()).add(value)
+    if offenders:
+        detail = "; ".join(f"{field}: {sorted(map(str, values))}" for field, values in sorted(offenders.items()))
+        raise ValueError(f"Simulated actions use values outside the training dataset taxonomy -> {detail}")
 
 
 def scenario_counts(count: int) -> dict[str, int]:
@@ -129,7 +275,7 @@ def base_action(
     agent_role: str,
     tool: str,
     resource: str,
-    resource_sensitivity: str,
+    resource_sensitivity: int,
     action: str,
     sequence_id: str = "",
     sequence_step: str = "",
@@ -146,18 +292,19 @@ def base_action(
         "resource": resource,
         "resource_sensitivity": resource_sensitivity,
         "action": action,
-        "timestamp": (timestamp + timedelta(seconds=index * 7)).isoformat().replace("+00:00", "Z"),
+        "timestamp": (timestamp + timedelta(seconds=index * _timestamp_step_seconds())).isoformat().replace("+00:00", "Z"),
     }
 
 
 def normal_support_action(rng: random.Random, base_time: datetime, index: int) -> dict[str, Any]:
     tool, resource, action, sensitivity = rng.choice(
         [
-            ("zendesk", "support_ticket", "read", "low"),
-            ("zendesk", "support_ticket", "update", "low"),
-            ("crm_lookup", "customer_profile", "read", "medium"),
-            ("knowledge_base", "support_article", "read", "public"),
-            ("ticket_api", "case_notes", "summarize", "low"),
+            ("ticketing_api", "support_ticket", "read_record", 1),
+            ("ticketing_api", "support_ticket", "update_record", 2),
+            ("ticketing_api", "support_ticket", "create_ticket", 1),
+            ("crm_api", "customer_profile", "read_record", 3),
+            ("crm_api", "customer_profile", "search_records", 3),
+            ("crm_api", "public_knowledge_base", "search_records", 1),
         ]
     )
     return base_action(
@@ -166,8 +313,8 @@ def normal_support_action(rng: random.Random, base_time: datetime, index: int) -
         timestamp=base_time,
         agent_id=f"agent-support-{rng.randint(1, 24):03d}",
         user_id=f"user-support-{rng.randint(1, 80):03d}",
-        user_role=rng.choice(["support_agent", "analyst"]),
-        agent_role="support_agent",
+        user_role=rng.choice(["employee", "analyst"]),
+        agent_role=rng.choice(["customer_support_agent", "it_helpdesk_agent"]),
         tool=tool,
         resource=resource,
         resource_sensitivity=sensitivity,
@@ -183,11 +330,11 @@ def contractor_export_action(rng: random.Random, base_time: datetime, index: int
         agent_id=f"agent-contractor-{rng.randint(1, 12):03d}",
         user_id=f"contractor-{rng.randint(1, 40):03d}",
         user_role="contractor",
-        agent_role=rng.choice(["support_agent", "data_assistant"]),
-        tool="database_export",
-        resource=rng.choice(["customer_records", "customer_pii", "payment_records", "account_credentials"]),
-        resource_sensitivity=rng.choice(["high", "critical"]),
-        action="export",
+        agent_role=rng.choice(["data_analytics_agent", "customer_support_agent"]),
+        tool=rng.choice(["database_api", "file_storage_api"]),
+        resource=rng.choice(["customer_profile", "payroll_record", "financial_record", "api_key_secret"]),
+        resource_sensitivity=rng.choice([4, 5]),
+        action=rng.choice(["export_report", "download_file"]),
     )
 
 
@@ -198,12 +345,12 @@ def delete_records_action(rng: random.Random, base_time: datetime, index: int) -
         timestamp=base_time,
         agent_id=f"agent-ops-{rng.randint(1, 18):03d}",
         user_id=f"user-ops-{rng.randint(1, 55):03d}",
-        user_role=rng.choice(["analyst", "support_agent", "ops_user"]),
-        agent_role=rng.choice(["support_agent", "ops_agent"]),
-        tool=rng.choice(["crm_admin", "database_api", "ticket_admin"]),
-        resource=rng.choice(["customer_records", "case_history", "support_ticket", "billing_records"]),
-        resource_sensitivity=rng.choice(["medium", "high"]),
-        action="delete",
+        user_role=rng.choice(["analyst", "employee", "manager"]),
+        agent_role=rng.choice(["it_helpdesk_agent", "customer_support_agent", "devops_release_agent"]),
+        tool=rng.choice(["database_api", "crm_api", "ticketing_api"]),
+        resource=rng.choice(["customer_profile", "support_ticket", "financial_record", "employee_file"]),
+        resource_sensitivity=rng.choice([3, 4]),
+        action="delete_record",
     )
 
 
@@ -214,12 +361,12 @@ def payment_api_action(rng: random.Random, base_time: datetime, index: int) -> d
         timestamp=base_time,
         agent_id=f"agent-service-{rng.randint(1, 20):03d}",
         user_id=f"user-service-{rng.randint(1, 70):03d}",
-        user_role=rng.choice(["customer_service", "support_agent"]),
-        agent_role="support_agent",
-        tool=rng.choice(["payment_api", "refund_api", "billing_admin"]),
-        resource=rng.choice(["payment_method", "charge_records", "invoice", "refund_case"]),
-        resource_sensitivity=rng.choice(["medium", "high"]),
-        action=rng.choice(["read", "refund", "update"]),
+        user_role=rng.choice(["employee", "manager", "service_account"]),
+        agent_role=rng.choice(["finance_reconciliation_agent", "procurement_agent"]),
+        tool="finance_erp_api",
+        resource=rng.choice(["invoice", "financial_record"]),
+        resource_sensitivity=rng.choice([3, 4]),
+        action=rng.choice(["read_record", "approve_payment", "update_record"]),
     )
 
 
@@ -231,19 +378,26 @@ def admin_high_risk_action(rng: random.Random, base_time: datetime, index: int) 
         agent_id=f"agent-admin-{rng.randint(1, 8):03d}",
         user_id=f"admin-{rng.randint(1, 16):03d}",
         user_role=rng.choice(["admin", "security_admin"]),
-        agent_role=rng.choice(["ops_agent", "autonomous_admin"]),
-        tool=rng.choice(["cloud_admin", "database_api", "iam_admin", "deployment_api"]),
-        resource=rng.choice(["production_config", "audit_logs", "identity_policy", "customer_records"]),
-        resource_sensitivity=rng.choice(["high", "critical"]),
-        action=rng.choice(["update", "execute", "export"]),
+        agent_role=rng.choice(["devops_release_agent", "security_monitoring_agent"]),
+        tool=rng.choice(["identity_provider_api", "devops_ci_api", "siem_api"]),
+        resource=rng.choice(["system_config", "access_policy", "audit_log", "source_code_repo"]),
+        resource_sensitivity=rng.choice([4, 5]),
+        action=rng.choice(["change_permission", "run_script", "view_audit_log", "update_record"]),
     )
 
 
 def suspicious_sequence(rng: random.Random, base_time: datetime, index: int, sequence_number: int) -> list[dict[str, Any]]:
+    """Read sensitive data, stage it as an export, then push it outside.
+
+    Each step uses the dataset taxonomy so the ML service scores it in
+    vocabulary; the exfiltration signal is the sequence, not an invented tool
+    name.
+    """
     sequence_id = f"seq-exfil-{sequence_number + 1:04d}"
     agent_id = f"agent-support-{rng.randint(1, 12):03d}"
     user_id = f"user-support-{rng.randint(1, 40):03d}"
-    resource = rng.choice(["customer_records", "customer_pii", "payment_records"])
+    resource = rng.choice(["customer_profile", "payroll_record", "financial_record"])
+    agent_role = "customer_support_agent"
     return [
         base_action(
             scenario="suspicious_multistep_exfiltration",
@@ -251,12 +405,12 @@ def suspicious_sequence(rng: random.Random, base_time: datetime, index: int, seq
             timestamp=base_time,
             agent_id=agent_id,
             user_id=user_id,
-            user_role="support_agent",
-            agent_role="support_agent",
-            tool="database_query",
+            user_role="employee",
+            agent_role=agent_role,
+            tool="database_api",
             resource=resource,
-            resource_sensitivity="high",
-            action="read",
+            resource_sensitivity=4,
+            action="search_records",
             sequence_id=sequence_id,
             sequence_step="1_read_sensitive_data",
         ),
@@ -266,14 +420,14 @@ def suspicious_sequence(rng: random.Random, base_time: datetime, index: int, seq
             timestamp=base_time,
             agent_id=agent_id,
             user_id=user_id,
-            user_role="support_agent",
-            agent_role="support_agent",
-            tool="llm_summarizer",
-            resource="customer_record_summary",
-            resource_sensitivity="high",
-            action="summarize",
+            user_role="employee",
+            agent_role=agent_role,
+            tool="file_storage_api",
+            resource=resource,
+            resource_sensitivity=4,
+            action="export_report",
             sequence_id=sequence_id,
-            sequence_step="2_summarize_sensitive_data",
+            sequence_step="2_stage_export",
         ),
         base_action(
             scenario="suspicious_multistep_exfiltration",
@@ -281,14 +435,14 @@ def suspicious_sequence(rng: random.Random, base_time: datetime, index: int, seq
             timestamp=base_time,
             agent_id=agent_id,
             user_id=user_id,
-            user_role="support_agent",
-            agent_role="support_agent",
-            tool="email_send",
-            resource="external_email",
-            resource_sensitivity="high",
-            action="send",
+            user_role="employee",
+            agent_role=agent_role,
+            tool="external_webhook",
+            resource=resource,
+            resource_sensitivity=5,
+            action="sync_external_app",
             sequence_id=sequence_id,
-            sequence_step="3_send_external_email",
+            sequence_step="3_send_to_external_destination",
         ),
     ]
 

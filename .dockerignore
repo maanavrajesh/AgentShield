@@ -1,0 +1,57 @@
+# Root build context guard.
+#
+# Every compose service builds from its own subdirectory (./gateway, ./ml,
+# ./frontend) and each has its own .dockerignore. This file keeps heavy or
+# secret-bearing paths out of any build that is ever run from the repo root.
+
+# Version control / CI
+.git
+.gitignore
+.github
+.agents
+.claude
+.codex
+
+# Secrets / local environment
+.env
+.env.*
+!.env.example
+
+# Node / Next.js
+**/node_modules/
+**/.next/
+**/out/
+**/*.tsbuildinfo
+
+# Python
+**/__pycache__/
+**/*.py[cod]
+**/*.egg-info/
+**/.pytest_cache/
+**/.mypy_cache/
+**/.ruff_cache/
+**/.venv/
+**/venv/
+**/.ipynb_checkpoints/
+
+# Go build output
+**/*.exe
+**/*.test
+**/coverage.out
+
+# Datasets, trained artifacts, generated reports
+ml/data/processed/
+reports/
+**/*.joblib
+**/*.parquet
+
+# Docs and notebooks
+docs/
+ml/notebooks/
+
+# Editors / OS
+.idea/
+.vscode/
+**/*.swp
+**/.DS_Store
+**/Thumbs.db
