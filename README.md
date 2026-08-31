@@ -3,6 +3,46 @@
 
 AgentShield is a runtime security gateway for autonomous AI agents that evaluates tool-use requests, enforces deterministic access policies, and records privacy-preserving, tamper-evident audit logs before sensitive or high-impact actions are executed.
 
+> ### Update — 2026-08-31: metrics regenerated, several real bugs fixed
+>
+> **Every number in this README was re-measured today** against the committed code
+> on a documented host, and the conditions for each are stated alongside it. The
+> previous figures cited a `docs/resume_metrics.md` that did not exist and, in the
+> case of the model metrics, were not reproducible in production. Full commands
+> and host specification: [`docs/resume_metrics.md`](docs/resume_metrics.md).
+>
+> Bugs found and fixed in the process — most of them only visible once the system
+> was actually run end to end:
+>
+> - **Three of six policy rules were dead.** They keyed on `tool: database_export`,
+>   `action: delete`, and `agent_role: autonomous_admin` — vocabulary the system
+>   never emits. A 1,000-action run produced **zero denies** while appearing to
+>   enforce a contractor-exfiltration ban. Rules rewritten against the real
+>   taxonomy; a reachability test now fails CI if a rule can never match.
+> - **The model contributed nothing at runtime.** Categorical values the gateway
+>   sent were absent from the training vocabulary, so `handle_unknown="ignore"`
+>   zeroed ~60 of 69 features and the score came entirely from four
+>   heuristically-fabricated numbers. Vocabulary aligned, and out-of-distribution
+>   input is now reported and forced to escalate rather than silently allowed.
+> - **The headline 0.9932 accuracy came from label leakage** — `permission_match`
+>   alone determines the label in 1337/1337 rows. The served model excludes the
+>   leaked columns; honest metrics are published beside a heuristic baseline.
+> - **`escalate` was internally recorded as `Allowed = true`.**
+> - **Throughput was capped by a single-worker scoring service**, not by the audit
+>   lock as assumed — 20-wide concurrency was *slower* than sequential. Fixed:
+>   16.3 → 41.0 req/s.
+> - **A numeric `resource_sensitivity` was rejected outright**, failing 1000/1000
+>   requests, because the gateway required a string where the dataset and the ML
+>   service both use integers.
+> - Pseudonymization moved from salted SHA-256 to keyed HMAC; the gateway now
+>   refuses to start in production with a default secret, `sslmode=disable`, or
+>   built-in credentials.
+>
+> The repository previously had **no tests and no CI**. It now has 360 Go test
+> cases (86.4% coverage), 81 Python tests, and GitHub Actions running all three
+> suites. Known limitations — including what the hash chain does *not* prove — are
+> stated in [`docs/threat_model.md`](docs/threat_model.md).
+
 ## Why This Matters
 
 Autonomous agents can move faster than human reviewers across tools like databases, ticketing systems, payment APIs, deployment systems, and SaaS admin consoles. A normal API gateway can authenticate a request, but it usually does not understand whether the agent's proposed action is appropriate for the user's role, the tool being invoked, the resource sensitivity, or the model-level risk signals behind the request.
@@ -69,20 +109,52 @@ The ML workflow turns structured agent-action records into a high-risk classifie
 3. `agentshield_ml.train` trains candidate classifiers, selects the best model, exports artifacts, and writes metrics.
 4. The FastAPI ML service loads the exported model and preprocessing pipeline for online scoring.
 
-Measured dataset/model values:
+Dataset: 2,200 rows, 15 columns, `access_decision` as the label
+(`Blocked=1435`, `Allowed=526`, `Needs_Human_Approval=239`, binarized to
+1,674 high-risk / 526 safe). Its origin is undocumented and its licence unknown;
+it is structurally consistent with synthetic generation. Full provenance,
+per-column definitions and limitations are in
+[`docs/dataset_card.md`](docs/dataset_card.md).
 
-- Dataset rows: 2,200.
-- Feature count: 69.
-- Target distribution: `Blocked=1435`, `Allowed=526`, `Needs_Human_Approval=239`.
-- Best model: `random_forest_classifier`.
-- Decision threshold: `0.585`.
-- Test accuracy: `0.9932`.
-- Test high-risk precision: `0.9911`.
-- Test high-risk recall: `1`.
-- Test high-risk F1: `0.9955`.
-- Test ROC-AUC: `0.9999`.
-- False block rate on test safe actions: `0.0286`.
-- Calibration error: TBD after probability calibration analysis.
+### What the model is worth
+
+Four columns in this dataset are consequences of the access decision rather than
+inputs to it. `permission_match == 0` implies `Blocked` in **1337 of 1337 rows** —
+a 100% pure label leak. Training on them produces an impressive number that cannot
+survive contact with production, so the served model excludes all four.
+
+| Configuration | Features | Accuracy | ROC-AUC |
+| --- | ---: | ---: | ---: |
+| Majority-class baseline | 0 | 0.7614 | n/a |
+| Three-rule heuristic baseline | 4 | 0.9409 | n/a |
+| **Primary model — served, leakage-free** | 65 | **0.7659** | **0.8275** |
+| Minus `permission_match` + `human_approval_required` | 67 | 0.9023 | 0.9632 |
+| Full-feature upper bound — *not servable* | 69 | 0.9932 | 0.9999 |
+
+Read the served row against the majority-class floor, not against the leaky one:
+the honest model beats "always answer high risk" by **0.0045 accuracy**. Its
+ROC-AUC of 0.8275 is the threshold-independent evidence that it ranks risk rather
+than echoing the class balance. A three-rule list over the leaked columns reaches
+0.9409 with no learning at all — which is exactly why those columns are excluded.
+
+### Generalization to unseen groups
+
+Random row splitting lets the same tool, role, and resource appear on both sides
+of the split. Holding out whole groups instead:
+
+| Held-out key | Grouped acc | Random acc | Grouped AUC | Random AUC |
+| --- | ---: | ---: | ---: | ---: |
+| `tool_requested` | 0.7891 | 0.7895 | 0.8356 | 0.8463 |
+| `agent_role` | **0.7423** | 0.7895 | 0.7974 | 0.8463 |
+| `resource_type` | 0.7682 | 0.7895 | 0.8116 | 0.8463 |
+| `tool_requested × requested_action` | 0.7845 | 0.7895 | 0.8335 | 0.8463 |
+
+Held-out `agent_role` accuracy falls **below** the 0.7614 majority floor: on an
+unfamiliar role, the thresholded model is worse than a constant answer. Reported
+as measured; no hyperparameter was changed to narrow the gap.
+
+Both tables are regenerated by `make train` into
+`ml/data/processed/models/{ablation_report,group_evaluation}.md`.
 
 ## Runtime Authorization Flow
 
@@ -142,47 +214,83 @@ AgentShield does not persist raw `agent_id`, `user_id`, or `resource` values in 
 - `user_id_hash`
 - `resource_hash`
 
-Hashes are computed with SHA-256 and `AGENTSHIELD_AUDIT_HASH_SALT`. The dashboard's Audit Events page shows hashed identifiers only, along with operational fields such as role, tool, action, sensitivity, risk score, and decision.
+Pseudonyms are computed with **HMAC-SHA256** keyed on
+`AGENTSHIELD_AUDIT_PSEUDONYM_SECRET` (the older `AGENTSHIELD_AUDIT_HASH_SALT` is
+still read, with a deprecation warning). A keyed MAC is the right construction
+here: the previous salted-SHA-256 scheme, combined with a publicly-known default
+salt and low-entropy identifiers, was reversible by brute force. The gateway now
+refuses to start in production while the secret is still the development
+placeholder.
+
+The dashboard's Audit Events page shows pseudonymized identifiers only, alongside
+operational fields — role, tool, action, sensitivity, risk score, decision — which
+are stored in the clear because policy review depends on them. See
+[`docs/threat_model.md`](docs/threat_model.md) for what this does and does not
+protect against.
 
 This keeps the audit trail useful for incident review while reducing exposure of direct identifiers in the logging layer.
 
 ## Tamper-Evident Hash Chain
 
-Each audit record stores `previous_hash` and `event_hash`. The hash formula recorded in `docs/resume_metrics.md` is:
+Each audit record stores `previous_hash` and `event_hash`:
 
 ```text
 SHA256(canonical_json(event_without_event_hash) + previous_hash)
 ```
 
-`GET /v1/audit/verify` recomputes the chain and returns:
+Records carry a `chain_schema_version`. Version 2 adds provenance —
+`request_id`, `model_version`, `model_artifact_sha256`, `policy_version`,
+`policy_sha256`, `gateway_version`, `decision_latency_ms` — to the hashed
+payload, so a decision can be traced to the exact model and policy that produced
+it. Version 1 records keep their original canonical form and still verify, which
+is what made adding provenance non-breaking. `chain_schema_version` is itself
+inside the v2 payload, so a v2 record cannot be re-labelled as v1 to shed the
+provenance fields.
 
-- `valid`
-- `first_invalid_event_id`
-- `total_events_verified`
-- `verification_duration_ms`
-- `latest_hash`
+`GET /v1/audit/verify` streams the chain in batches at constant memory and
+returns `valid`, `first_invalid_event_id`, `total_events_verified`,
+`verification_duration_ms`, `latest_hash`, and `latest_position`.
+`GET /v1/audit/chain/head` exposes the head position and hash for external
+checkpointing.
 
-The integration coverage in `docs/resume_metrics.md` inserts 3 valid PostgreSQL audit events, mutates one stored row, and verifies that the first invalid event ID is returned.
+Verified end to end: 1,000 events verify in 36 ms; an `UPDATE` against a stored
+row makes verification report `valid: false` and name that exact event.
 
-Measured audit verification benchmarks:
+**What this does not prove:** an actor with full database write access can rewrite
+a record and recompute every subsequent hash, and truncating the tail leaves a
+shorter chain that verifies cleanly. The chain demonstrates internal consistency,
+not authenticity. Defeating either requires a signed or externally-anchored chain
+head, which is not implemented — see
+[`docs/threat_model.md`](docs/threat_model.md).
 
-| Events | Time | Throughput | Memory |
+Measured **in-memory hash-chain verification** — `BenchmarkVerifyChainRecords`
+recomputes every hash over records already in a slice, with **no database or API
+I/O**. This is a hashing-speed number, not an audit throughput number:
+
+| Events | Time/op | Throughput | Memory/op |
 | ---: | ---: | ---: | ---: |
-| 1,000 | 2.75 ms/op | about 363k events/sec | 1.31 MB/op |
-| 10,000 | 26.86 ms/op | about 372k events/sec | 13.05 MB/op |
-| 100,000 | 251.14 ms/op | about 398k events/sec | 130.41 MB/op |
+| 1,000 | 3.40–3.78 ms | 265K–294K events/sec | 1.75 MB |
+| 10,000 | 36.4–52.4 ms | 191K–275K events/sec | 17.5 MB |
+| 100,000 | 401–415 ms | 241K–249K events/sec | 174 MB |
+
+Memory scales linearly with chain length — 174 MB to verify 100K events — which
+is why `/v1/audit/verify` streams in batches and full verification is an
+administrative operation rather than a routine request.
 
 ## Performance And Model Metrics
 
-Simulation metrics from `docs/resume_metrics.md`, generated with `python scripts/simulate_agent_actions.py --base-url http://127.0.0.1:18080 --count 1000`:
+**Sequential end-to-end** (`--count 1000`, concurrency 1) — each action is a full
+round trip: HTTP → model scoring → policy evaluation → hash-chained Postgres
+insert.
 
-- Total actions: `1000`.
-- Successful gateway responses: `1000`.
-- Failed gateway responses: `0`.
-- Decisions: `allow=419`, `deny=150`, `escalate=431`.
-- Average authorization latency: `46.903 ms`.
-- P95 authorization latency: `65.505 ms`.
-- Max authorization latency: `246.253 ms`.
+- Total actions: `1000`; successful `1000`; failed `0`.
+- Decisions: `allow=208`, `deny=150`, `escalate=642`. The 150 denies come from the
+  deterministic contractor-exfiltration rule and are independent of the risk score.
+- Average authorization latency: `87.4 ms` (P95 `115.5 ms`, max `185.6 ms`) in the
+  shipped 4-scoring-worker configuration against a chain already holding ~765
+  events; `45.4 ms` (P95 `64.2 ms`) with a single worker against an empty chain.
+  Sequential traffic gains nothing from extra workers — they pay off under
+  concurrency, below.
 
 Highest-risk tools from the same run:
 
@@ -194,19 +302,32 @@ Highest-risk tools from the same run:
 | `cloud_admin` | 0.973329 | 1.0 | 22 |
 | `llm_summarizer` | 0.970584 | 0.970584 | 40 |
 
-Load test metrics from `docs/resume_metrics.md`, generated with `python scripts/load_test.py --base-url http://127.0.0.1:18080 --requests 1000 --concurrency 20 --timeout 10`:
+**Concurrent end-to-end** (`--requests 1000 --concurrency 20`), showing what
+finding the real bottleneck was worth:
 
-- Total requests: `1000`.
-- Successful gateway responses: `1000`.
-- Failed gateway responses: `0`.
-- Requests/sec: `22.991`.
-- Error rate: `0.000000`.
-- Average authorization latency: `864.068 ms`.
-- P50 authorization latency: `852.455 ms`.
-- P95 authorization latency: `1126.723 ms`.
-- P99 authorization latency: `1277.972 ms`.
-- Max authorization latency: `1585.304 ms`.
-- Status codes: `200=1000`.
+| Metric | 1 scoring worker | 4 scoring workers |
+| --- | ---: | ---: |
+| Requests/sec | 16.3 | **41.0** |
+| Average latency | 1222.2 ms | **482.4 ms** |
+| P95 / P99 | 1549.7 / 1785.5 ms | 893.3 / 996.2 ms |
+| Error rate | 0.0 | 0.0 |
+
+With a single scoring worker, going 20-wide was *worse than sequential*
+(16.3 req/s against 22 req/s). The obvious suspect was the audit chain — every
+insert takes one global `pg_advisory_xact_lock`. Measuring it directly ruled that
+out: inserts run at **222–247/sec and are flat from concurrency 1 to 32** (the
+serialization is real and buys nothing, but it sits ~5× above the end-to-end
+rate). The actual ceiling was the scoring service — CPU-bound scikit-learn
+inference behind a synchronous endpoint, serializing on the GIL at 17.1 score/s
+at concurrency 20. Running 4 worker processes lifts that to 49.7 score/s, and
+end-to-end throughput follows it almost exactly.
+
+Both limits are real: **the audit chain is globally serialized at ~220–250
+appends/sec, and scoring costs ~40 ms of CPU per request.** Whichever is lower
+for a given deployment is the ceiling.
+
+Full conditions, commands, and host specification:
+[`docs/resume_metrics.md`](docs/resume_metrics.md).
 
 ## How To Run Locally
 
@@ -321,7 +442,11 @@ Open the dashboard:
 http://localhost:3000
 ```
 
-For a timed walkthrough, see `docs/demo_script.md`.
+Further reading: [`docs/resume_metrics.md`](docs/resume_metrics.md) for measured
+numbers and how to reproduce them, [`docs/threat_model.md`](docs/threat_model.md)
+for what the controls do and do not cover, and
+[`docs/dataset_card.md`](docs/dataset_card.md) for dataset provenance and the
+leakage analysis.
 
 ## Future Work
 

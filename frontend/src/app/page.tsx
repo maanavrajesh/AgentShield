@@ -1,9 +1,12 @@
 import { MetricCard, Notice, PageHeader, RiskMeter } from "@/components/ui";
-import { fetchAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
+import { MAX_AUDIT_EVENT_LIMIT, fetchRecentAuditEvents, getGatewayBaseUrl } from "@/lib/gateway";
 import { formatNumber, formatRisk, summarizeAuditEvents } from "@/lib/metrics";
 
+// Overview aggregates a bounded recent window rather than the whole table.
+const OVERVIEW_WINDOW = MAX_AUDIT_EVENT_LIMIT;
+
 export default async function OverviewPage() {
-  const result = await fetchAuditEvents();
+  const result = await fetchRecentAuditEvents(OVERVIEW_WINDOW);
   const events = result.data?.events ?? [];
   const metrics = summarizeAuditEvents(events);
 
@@ -18,7 +21,11 @@ export default async function OverviewPage() {
       {result.error ? <Notice tone="danger">Gateway unavailable: {result.error}</Notice> : null}
 
       <div className="metric-grid">
-        <MetricCard label="Total actions" value={formatNumber(metrics.totalActions)} detail="audit trail" />
+        <MetricCard
+          label="Total actions"
+          value={formatNumber(metrics.totalActions)}
+          detail={`most recent ${formatNumber(OVERVIEW_WINDOW)} audit events`}
+        />
         <MetricCard label="Allowed" value={formatNumber(metrics.decisionCounts.allow ?? 0)} tone="allow" />
         <MetricCard label="Denied" value={formatNumber(metrics.decisionCounts.deny ?? 0)} tone="deny" />
         <MetricCard label="Escalated" value={formatNumber(metrics.decisionCounts.escalate ?? 0)} tone="escalate" />
